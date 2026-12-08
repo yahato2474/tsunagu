@@ -28,20 +28,45 @@ struct Tailnet {
 
 // MARK: - Tailscale CLI
 
+// 失敗の原因を後から追えるように ~/Library/Logs/Tsunagu.log に残す
+func logLine(_ msg: String) {
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Tsunagu.log")
+    let line = "\(ISO8601DateFormatter().string(from: Date())) \(msg)\n"
+    if let h = try? FileHandle(forWritingTo: url) {
+        h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
+    } else {
+        try? Data(line.utf8).write(to: url)
+    }
+}
+
 @discardableResult
-func runTailscale(_ args: [String]) -> (status: Int32, out: Data, err: String) {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: tailscalePath)
-    p.arguments = args
-    let out = Pipe(), err = Pipe()
-    p.standardOutput = out
-    p.standardError = err
-    do { try p.run() } catch { return (-1, Data(), error.localizedDescription) }
-    // 先に読み切ってから待つ (パイプが詰まって止まるのを防ぐ)
-    let outData = out.fileHandleForReading.readDataToEndOfFile()
-    let errData = err.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
-    return (p.terminationStatus, outData, String(data: errData, encoding: .utf8) ?? "")
+func runTailscale(_ args: [String], timeout: TimeInterval = 10) -> (status: Int32, out: Data, err: String) {
+    autoreleasepool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tailscalePath)
+        p.arguments = args
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        do { try p.run() } catch { return (-1, Data(), error.localizedDescription) }
+        // 出力は別スレッドで読み切る (パイプが詰まって止まるのを防ぐ)
+        var outData = Data(), errData = Data()
+        let g = DispatchGroup()
+        DispatchQueue.global().async(group: g) { outData = out.fileHandleForReading.readDataToEndOfFile() }
+        DispatchQueue.global().async(group: g) { errData = err.fileHandleForReading.readDataToEndOfFile() }
+        // CLI が固まってもメニューが開かなくならないよう、時間切れで打ち切る
+        var timedOut = false
+        if g.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            p.terminate()
+            _ = g.wait(timeout: .now() + 2)
+        }
+        p.waitUntilExit()
+        try? out.fileHandleForReading.close()
+        try? err.fileHandleForReading.close()
+        let errText = (timedOut ? "タイムアウト " : "") + (String(data: errData, encoding: .utf8) ?? "")
+        return (p.terminationStatus, outData, errText)
+    }
 }
 
 func parseDevice(_ d: [String: Any]) -> Device? {
@@ -69,9 +94,19 @@ func fetchTailnet() -> Tailnet {
         t.error = "Tailscale.app が見つかりません"
         return t
     }
-    let r = runTailscale(["status", "--json"])
-    guard let json = try? JSONSerialization.jsonObject(with: r.out) as? [String: Any] else {
-        t.error = "Tailscale から状態を取得できません"
+    // 一時的な失敗 (スリープ復帰直後など) は少し待って取り直す
+    var json: [String: Any]?
+    var last = (status: Int32(0), out: Data(), err: "")
+    for attempt in 1...3 {
+        last = runTailscale(["status", "--json"])
+        json = try? JSONSerialization.jsonObject(with: last.out) as? [String: Any]
+        if json != nil { break }
+        logLine("status --json 失敗 (\(attempt)回目) exit=\(last.status) err=\(last.err.trimmingCharacters(in: .whitespacesAndNewlines)) out=\(String(data: last.out.prefix(200), encoding: .utf8) ?? "")")
+        if attempt < 3 { Thread.sleep(forTimeInterval: 0.7) }
+    }
+    guard let json else {
+        let detail = last.err.split(separator: "\n").first.map(String.init) ?? "exit \(last.status)"
+        t.error = "Tailscale から状態を取得できません (\(detail.prefix(60)))"
         return t
     }
     t.running = (json["BackendState"] as? String) == "Running"
